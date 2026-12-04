@@ -25,15 +25,45 @@ const formatLocalDate = (date) =>
   + `${(date.getMonth() + 1).toString().padStart(2, '0')}-`
   + `${date.getDate().toString().padStart(2, '0')}`;
 
+const normalizeWeighingMethod = (value) => {
+  if (value == null || String(value).trim() === '') return 'self';
+  const normalized = String(value).trim().toLowerCase();
+  if (['self', 'timbang_sendiri'].includes(normalized)) return 'self';
+  if (['store', 'timbang_toko', 'timbang_di_toko'].includes(normalized)) return 'store';
+  return null;
+};
+
+let orderSchemaReadyPromise = null;
+const ensureOrderSchema = async () => {
+  if (!orderSchemaReadyPromise) {
+    orderSchemaReadyPromise = (async () => {
+      const [cols] = await pool.query(
+        "SHOW COLUMNS FROM `orders` LIKE 'weighing_method'"
+      );
+      if (cols.length === 0) {
+        await pool.query(
+          "ALTER TABLE `orders` ADD COLUMN `weighing_method` ENUM('self', 'store') DEFAULT 'self' AFTER `category_type`"
+        );
+      }
+    })().catch((err) => {
+      orderSchemaReadyPromise = null;
+      throw err;
+    });
+  }
+  return orderSchemaReadyPromise;
+};
+
 // POST /api/orders (Buat Pesanan Laundry Baru)
 const createOrder = async (req, res, next) => {
   try {
+    await ensureOrderSchema();
     const userId = req.user.id;
     const {
       service_id,
       service_name,
       delivery,
       category_type, // 'pickup_outlet' or 'delivery'
+      weighing_method, // 'self' or 'store'
       quantity = 1,
       pickup_date,
       pickup_time,
@@ -61,8 +91,19 @@ const createOrder = async (req, res, next) => {
       });
     }
 
-    const qty = Number(quantity);
-    if (!Number.isFinite(qty) || qty <= 0 || qty > 500) {
+    const finalWeighingMethod = normalizeWeighingMethod(weighing_method);
+    if (!finalWeighingMethod) {
+      return res.status(400).json({
+        success: false,
+        field: 'weighing_method',
+        message: 'Metode penimbangan tidak valid.',
+      });
+    }
+
+    const isStoreWeighing = finalWeighingMethod === 'store';
+    const rawQty = quantity == null ? 0 : Number(quantity);
+    const qty = isStoreWeighing ? 0 : rawQty;
+    if (!isStoreWeighing && (!Number.isFinite(qty) || qty <= 0 || qty > 500)) {
       return res.status(400).json({
         success: false,
         field: 'quantity',
@@ -172,11 +213,11 @@ const createOrder = async (req, res, next) => {
       // 4. Insert order
       const [orderResult] = await connection.query(
         `INSERT INTO orders (
-          order_code, user_id, service_id, service_name, service_variant, category_type, delivery_address,
+          order_code, user_id, service_id, service_name, service_variant, category_type, weighing_method, delivery_address,
           quantity, unit, price_per_unit, subtotal, delivery_fee, discount_amount,
           promo_code, total_price, pickup_date, pickup_time, payment_method, payment_status,
           order_status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', 'menunggu_penjemputan', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', 'menunggu_penjemputan', ?)`,
         [
           orderCode,
           userId,
@@ -184,6 +225,7 @@ const createOrder = async (req, res, next) => {
           service.name,
           service.name === 'Cuci Express' ? 'Express' : 'Reguler',
           finalCategoryType,
+          finalWeighingMethod,
           deliveryAddress,
           qty,
           service.unit,
@@ -203,13 +245,15 @@ const createOrder = async (req, res, next) => {
       const orderId = orderResult.insertId;
 
       // 5. Create initial tracking record
+      const initialStatusMessage = isStoreWeighing
+        ? 'Pesanan berhasil dibuat dan menunggu penimbangan petugas.'
+        : 'Pesanan berhasil dibuat dan menunggu penjemputan.';
       await connection.query(
         `INSERT INTO order_tracking (
           order_id, current_step, step_index, driver_name, driver_phone, driver_vehicle,
           driver_lat, driver_lng, estimated_delivery, last_status_message
-        ) VALUES (?, 'Menunggu Penjemputan', 1, NULL, NULL, NULL, NULL, NULL, NULL,
-                  'Pesanan berhasil dibuat dan menunggu penjemputan.')`,
-        [orderId]
+        ) VALUES (?, 'Menunggu Penjemputan', 1, NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
+        [orderId, initialStatusMessage]
       );
 
       // Fetch created order
@@ -279,10 +323,13 @@ const getOrders = async (req, res, next) => {
     // Map to frontend RiwayatOrderItem format for convenience
     const formattedList = rows.map((o) => {
       const isOngoing = ['menunggu_penjemputan', 'sedang_dicuci', 'siap_diambil', 'sedang_diantar'].includes(o.order_status);
+      const isPendingWeight = o.weighing_method === 'store' && Number(o.quantity) <= 0;
       return {
         ...o,
         orderId: o.order_code,
-        serviceName: `${o.service_name} - ${o.quantity}${o.unit}`,
+        serviceName: isPendingWeight
+          ? `${o.service_name} - Timbang di Toko`
+          : `${o.service_name} - ${o.quantity}${o.unit}`,
         date: o.formatted_date || o.pickup_date,
         status: isOngoing ? 'Berlangsung' : 'Selesai',
       };
@@ -361,7 +408,10 @@ const getActiveOrder = async (req, res, next) => {
     }
 
     const timeOrStatus = order.pickup_time ? `${order.pickup_time} WIB` : '';
-    const summaryText = `${order.service_name} • ${Number(order.quantity)} ${order.unit || 'kg'} • ${formattedPickupDate ? `${formattedPickupDate}, ` : ''}${timeOrStatus || statusLabel}`;
+    const weightPart = order.weighing_method === 'store' && Number(order.quantity) <= 0
+      ? 'Timbang di Toko'
+      : `${Number(order.quantity)} ${order.unit || 'kg'}`;
+    const summaryText = `${order.service_name} • ${weightPart} • ${formattedPickupDate ? `${formattedPickupDate}, ` : ''}${timeOrStatus || statusLabel}`;
 
     res.status(200).json({
       success: true,
@@ -380,6 +430,7 @@ const getActiveOrder = async (req, res, next) => {
         pickupDate: order.pickup_date,
         pickupTime: order.pickup_time,
         categoryType: order.category_type,
+        weighingMethod: order.weighing_method || 'self',
         statusLabel,
         summaryText,
         estimatedDelivery: order.estimated_delivery || '16.00 WIB',
@@ -449,7 +500,7 @@ const payOrder = async (req, res, next) => {
     }
 
     const [orders] = await pool.query(
-      `SELECT id, order_code, service_name, total_price, payment_status
+      `SELECT id, order_code, service_name, total_price, payment_status, weighing_method
        FROM orders WHERE (id = ? OR order_code = ?) AND user_id = ?`,
       [id, id, userId]
     );
@@ -467,6 +518,13 @@ const payOrder = async (req, res, next) => {
         success: true,
         message: 'Pesanan ini sudah dibayar.',
         data: { order_code: order.order_code, payment_status: 'paid' },
+      });
+    }
+
+    if (order.weighing_method === 'store' && Number(order.total_price) <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pesanan Timbang di Toko belum ditimbang oleh petugas. Total biaya akan tersedia setelah ditimbang.',
       });
     }
 
@@ -592,6 +650,7 @@ const updateOrderStatus = async (req, res, next) => {
     const { id } = req.params;
     const {
       order_status,
+      quantity,
       step_index,
       current_step,
       last_status_message,
@@ -634,7 +693,7 @@ const updateOrderStatus = async (req, res, next) => {
     }
 
     const [orders] = await pool.query(
-      'SELECT id FROM orders WHERE id = ? OR order_code = ?',
+      'SELECT id, price_per_unit, delivery_fee, discount_amount FROM orders WHERE id = ? OR order_code = ?',
       [id, id]
     );
 
@@ -645,7 +704,28 @@ const updateOrderStatus = async (req, res, next) => {
       });
     }
 
-    const orderId = orders[0].id;
+    const existingOrder = orders[0];
+    const orderId = existingOrder.id;
+
+    if (quantity != null) {
+      const weighedQty = Number(quantity);
+      if (!Number.isFinite(weighedQty) || weighedQty <= 0 || weighedQty > 500) {
+        return res.status(400).json({
+          success: false,
+          field: 'quantity',
+          message: 'Berat/jumlah hasil timbangan harus lebih dari 0 dan maksimal 500.',
+        });
+      }
+      const subtotal = weighedQty * Number(existingOrder.price_per_unit);
+      const totalPrice = Math.max(
+        0,
+        subtotal + Number(existingOrder.delivery_fee || 0) - Number(existingOrder.discount_amount || 0)
+      );
+      await pool.query(
+        'UPDATE orders SET quantity = ?, subtotal = ?, total_price = ? WHERE id = ?',
+        [weighedQty, subtotal, totalPrice, orderId]
+      );
+    }
 
     if (order_status) {
       await pool.query('UPDATE orders SET order_status = ? WHERE id = ?', [order_status, orderId]);
@@ -693,6 +773,7 @@ const updateOrderStatus = async (req, res, next) => {
 };
 
 module.exports = {
+  ensureOrderSchema,
   createOrder,
   getOrders,
   getActiveOrder,

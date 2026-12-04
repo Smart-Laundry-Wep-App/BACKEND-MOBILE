@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `service_name` VARCHAR(100) NOT NULL,
   `service_variant` VARCHAR(100) DEFAULT 'Reguler',
   `category_type` ENUM('pickup_outlet', 'delivery') DEFAULT 'pickup_outlet',
+  `weighing_method` ENUM('self', 'store') DEFAULT 'self',
   `delivery_address` VARCHAR(500) DEFAULT NULL,
   `quantity` DECIMAL(8,2) NOT NULL DEFAULT 1.00,
   `unit` VARCHAR(20) DEFAULT 'kg',

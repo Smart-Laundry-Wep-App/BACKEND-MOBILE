@@ -76,6 +76,13 @@ const createPaymentCharge = async (req, res, next) => {
       });
     }
 
+    if (order.weighing_method === 'store' && Number(order.total_price) <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pesanan Timbang di Toko belum ditimbang oleh petugas. Total pembayaran akan tersedia setelah ditimbang.',
+      });
+    }
+
     if (grossAmount != null && Math.round(Number(grossAmount)) !== Math.round(Number(order.total_price))) {
       return res.status(400).json({
         success: false,

@@ -72,6 +72,14 @@ async function runMigration() {
         'ALTER TABLE `orders` ADD COLUMN `delivery_address` VARCHAR(500) DEFAULT NULL AFTER `category_type`'
       );
     }
+    const [weighingCols] = await rootConnection.query(
+      "SHOW COLUMNS FROM `orders` LIKE 'weighing_method'"
+    );
+    if (weighingCols.length === 0) {
+      await rootConnection.query(
+        "ALTER TABLE `orders` ADD COLUMN `weighing_method` ENUM('self', 'store') DEFAULT 'self' AFTER `category_type`"
+      );
+    }
     await rootConnection.query(
       "ALTER TABLE `orders` ALTER COLUMN `order_status` SET DEFAULT 'menunggu_penjemputan'"
     );

@@ -3,6 +3,7 @@ const cors = require('cors');
 const morgan = require('morgan');
 const dotenv = require('dotenv');
 const { testConnection } = require('./config/database');
+const { ensureOrderSchema } = require('./controllers/orderController');
 const apiRoutes = require('./routes');
 const { notFoundHandler, errorHandler } = require('./middlewares/errorHandler');
 
@@ -44,6 +45,7 @@ const startServer = async () => {
     // Check database connection
     try {
       await testConnection();
+      await ensureOrderSchema();
     } catch (dbErr) {
       console.warn('⚠️  [Database Warning] MySQL belum terhubung. Pastikan XAMPP / MySQL Service sudah di-start (Port 3306).');
     }
