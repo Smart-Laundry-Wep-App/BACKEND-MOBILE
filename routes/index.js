@@ -37,7 +37,9 @@ router.get('/', (req, res) => {
         updateStatus: 'PUT /api/orders/:id/status',
       },
       payments: {
-        webhook: 'POST /api/payments/xendit-webhook',
+        charge: 'POST /api/payments/charge',
+        webhook: 'POST /api/payments/webhook',
+        status: 'GET /api/payments/status/:orderId',
       },
       tracking: {
         live: 'GET /api/tracking/:orderCode',

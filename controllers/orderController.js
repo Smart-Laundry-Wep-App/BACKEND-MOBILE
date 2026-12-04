@@ -1,10 +1,29 @@
 const { pool } = require('../config/database');
+const {
+  isConfigured: isMidtransConfigured,
+  createSnapTransaction,
+} = require('../config/midtrans');
+const { syncPaymentStatusFromGateway } = require('./paymentController');
 
 // Helper to generate unique order code like #SL0142 or SCA-2841
 const generateOrderCode = () => {
   const randomNum = Math.floor(1000 + Math.random() * 9000);
   return `SCA-${randomNum}`;
 };
+
+// Parse 'YYYY-MM-DD' sebagai tanggal lokal (menghindari pergeseran zona waktu).
+const parseLocalDate = (value) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value).trim());
+  if (match) {
+    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+  return new Date(value);
+};
+
+const formatLocalDate = (date) =>
+  `${date.getFullYear().toString().padStart(4, '0')}-`
+  + `${(date.getMonth() + 1).toString().padStart(2, '0')}-`
+  + `${date.getDate().toString().padStart(2, '0')}`;
 
 // POST /api/orders (Buat Pesanan Laundry Baru)
 const createOrder = async (req, res, next) => {
@@ -52,7 +71,7 @@ const createOrder = async (req, res, next) => {
     }
 
     if (pickup_date) {
-      const parsedDate = new Date(pickup_date);
+      const parsedDate = parseLocalDate(pickup_date);
       const today = new Date();
       today.setHours(0, 0, 0, 0);
       if (isNaN(parsedDate.getTime()) || parsedDate < today) {
@@ -135,14 +154,14 @@ const createOrder = async (req, res, next) => {
     discountAmount = Math.min(discountAmount, subtotal + deliveryFee);
     const totalPrice = Math.max(0, subtotal + deliveryFee - discountAmount);
     const orderCode = generateOrderCode();
-    const pickupDate = pickup_date ? new Date(pickup_date) : new Date();
+    const pickupDate = pickup_date ? parseLocalDate(pickup_date) : new Date();
     if (Number.isNaN(pickupDate.getTime())) {
       return res.status(400).json({
         success: false,
         message: 'Tanggal pengambilan tidak valid.',
       });
     }
-    const formattedPickupDate = pickupDate.toISOString().split('T')[0];
+    const formattedPickupDate = formatLocalDate(pickupDate);
     const formattedPickupTime = pickup_time || '06.00 - 10.00';
 
     const connection = await pool.getConnection();
@@ -407,7 +426,7 @@ const getOrderById = async (req, res, next) => {
   }
 };
 
-// POST /api/orders/:id/pay (Create a real Xendit invoice)
+// POST /api/orders/:id/pay (Create a Midtrans Snap transaction)
 const payOrder = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -422,15 +441,16 @@ const payOrder = async (req, res, next) => {
       });
     }
 
-    if (!process.env.XENDIT_SECRET_KEY) {
+    if (!isMidtransConfigured()) {
       return res.status(503).json({
         success: false,
-        message: 'Pembayaran belum aktif. Atur XENDIT_SECRET_KEY di backend.',
+        message: 'Pembayaran belum aktif. Atur MIDTRANS_SERVER_KEY di backend.',
       });
     }
 
     const [orders] = await pool.query(
-      'SELECT id, order_code, total_price, payment_status FROM orders WHERE (id = ? OR order_code = ?) AND user_id = ?',
+      `SELECT id, order_code, service_name, total_price, payment_status
+       FROM orders WHERE (id = ? OR order_code = ?) AND user_id = ?`,
       [id, id, userId]
     );
 
@@ -451,10 +471,22 @@ const payOrder = async (req, res, next) => {
     }
 
     const [existingPayments] = await pool.query(
-      "SELECT external_id, provider_invoice_id, checkout_url, status FROM payment_transactions WHERE order_id = ? AND payment_method = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
+      `SELECT external_id, provider_invoice_id, checkout_url, provider_response, amount, status
+       FROM payment_transactions
+       WHERE order_id = ? AND payment_method = ? AND status = 'pending'
+       ORDER BY id DESC LIMIT 1`,
       [order.id, method]
     );
-    if (existingPayments.length) {
+    if (existingPayments.length && existingPayments[0].checkout_url) {
+      let snapToken = existingPayments[0].provider_invoice_id;
+      try {
+        const parsed = typeof existingPayments[0].provider_response === 'string'
+          ? JSON.parse(existingPayments[0].provider_response)
+          : existingPayments[0].provider_response;
+        snapToken = parsed?.token || snapToken;
+      } catch {
+        // abaikan, pakai provider_invoice_id
+      }
       return res.status(200).json({
         success: true,
         message: 'Tagihan pembayaran masih aktif.',
@@ -463,49 +495,32 @@ const payOrder = async (req, res, next) => {
           payment_status: 'unpaid',
           payment_method: method,
           payment_url: existingPayments[0].checkout_url,
+          redirect_url: existingPayments[0].checkout_url,
+          snap_token: snapToken || null,
           payment_invoice_id: existingPayments[0].provider_invoice_id,
+          amount: Number(existingPayments[0].amount),
         },
       });
     }
 
-    const externalId = `${order.order_code}-${Date.now()}`;
-    const credentials = Buffer.from(`${process.env.XENDIT_SECRET_KEY}:`).toString('base64');
-    const gatewayResponse = await fetch('https://api.xendit.co/v2/invoices', {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${credentials}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        external_id: externalId,
-        amount: Math.round(Number(order.total_price)),
-        currency: 'IDR',
-        description: `Pembayaran ${order.order_code}`,
-        payment_methods: [method],
-        invoice_duration: 86400,
-      }),
-      signal: AbortSignal.timeout(15000),
+    const transaction = await createSnapTransaction({
+      order,
+      paymentMethod: method,
+      user: req.user,
     });
-    const invoice = await gatewayResponse.json();
-    if (!gatewayResponse.ok) {
-      return res.status(502).json({
-        success: false,
-        message: invoice.message || 'Gateway pembayaran gagal membuat tagihan.',
-      });
-    }
 
     await pool.query(
       `INSERT INTO payment_transactions
-       (order_id, external_id, provider_invoice_id, payment_method, amount, checkout_url, provider_response)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (order_id, provider, external_id, provider_invoice_id, payment_method, amount, checkout_url, provider_response)
+       VALUES (?, 'midtrans', ?, ?, ?, ?, ?, ?)`,
       [
         order.id,
-        externalId,
-        invoice.id || null,
+        transaction.externalId,
+        transaction.token || null,
         method,
-        order.total_price,
-        invoice.invoice_url || null,
-        JSON.stringify(invoice),
+        transaction.amount,
+        transaction.redirectUrl || null,
+        JSON.stringify(transaction.raw || {}),
       ]
     );
     await pool.query(
@@ -515,14 +530,17 @@ const payOrder = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      message: 'Tagihan berhasil dibuat. Selesaikan pembayaran melalui tautan Xendit.',
+      message: 'Tagihan berhasil dibuat. Selesaikan pembayaran melalui halaman Midtrans.',
       data: {
         order_code: order.order_code,
         payment_status: 'unpaid',
         payment_method: method,
-        payment_url: invoice.invoice_url || null,
-        payment_invoice_id: invoice.id || null,
-        expires_at: invoice.expiry_date || null,
+        payment_url: transaction.redirectUrl || null,
+        redirect_url: transaction.redirectUrl || null,
+        snap_token: transaction.token || null,
+        payment_invoice_id: transaction.token || null,
+        amount: transaction.amount,
+        expires_at: null,
       },
     });
   } catch (error) {
@@ -540,14 +558,28 @@ const getPaymentStatus = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Pesanan tidak ditemukan.' });
     }
     const [payments] = await pool.query(
-      `SELECT external_id, provider_invoice_id, payment_method, amount, status,
+      `SELECT id, order_id, external_id, provider_invoice_id, payment_method, amount, status,
               checkout_url, paid_at, created_at
        FROM payment_transactions WHERE order_id = ? ORDER BY id DESC LIMIT 1`,
       [orders[0].id]
     );
+
+    const syncedPayment = payments[0]
+      ? await syncPaymentStatusFromGateway(payments[0])
+      : null;
+
+    const [refreshed] = await pool.query(
+      'SELECT payment_status FROM orders WHERE id = ?',
+      [orders[0].id]
+    );
+
     res.status(200).json({
       success: true,
-      data: { ...orders[0], payment: payments[0] || null },
+      data: {
+        ...orders[0],
+        payment_status: refreshed[0]?.payment_status || orders[0].payment_status,
+        payment: syncedPayment || null,
+      },
     });
   } catch (error) {
     next(error);
